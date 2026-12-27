@@ -178,10 +178,22 @@ func TestConnectionError(t *testing.T) {
 		{errors.New("secret"), "Ошибка соединения"},
 	} {
 		raw := &url.Error{Op: "Get", URL: "https://example.org/media?sig=secret", Err: tc.err}
-		msg := connectionError("example.org", raw).Error()
+		wrapped := connectionError("example.org", raw)
+		msg := wrapped.Error()
 		if !strings.Contains(msg, tc.want) || strings.Contains(msg, "secret") {
 			t.Errorf("unsafe or imprecise error: %s", msg)
 		}
+		// LAN diagnostic error code must never leak hostnames or secrets.
+		code := fetchErrorCode(wrapped)
+		if code == "" || strings.Contains(code, "example.org") || strings.Contains(code, "secret") {
+			t.Errorf("unsafe fetchErrorCode(%q) = %q", msg, code)
+		}
+	}
+	if got := fetchErrorCode(errTunnelChanged); got != "tunnel_changed" {
+		t.Errorf("fetchErrorCode(errTunnelChanged) = %q", got)
+	}
+	if got := fetchErrorCode(errTooLarge); got != "too_large" {
+		t.Errorf("fetchErrorCode(errTooLarge) = %q", got)
 	}
 }
 

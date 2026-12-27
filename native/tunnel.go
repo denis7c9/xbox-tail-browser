@@ -149,7 +149,6 @@ func (m *tunnelManager) updateStatus(fn func(*lan.TailscaleStatus)) {
 
 func (m *tunnelManager) Status() lan.TailscaleStatus {
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	st := m.status
 	if st.State == "" {
 		if m.registered {
@@ -164,6 +163,9 @@ func (m *tunnelManager) Status() lan.TailscaleStatus {
 		st.ExitIP = m.savedExit
 		st.HasExit = true
 	}
+	m.mu.Unlock()
+
+	st.UIStage, st.WorkerStage, st.UIHeartbeatAt, st.FetchCount, st.FetchInflight, st.FetchLastStatus, st.FetchLastError = snapshotUIDiag()
 	return st
 }
 
@@ -1238,6 +1240,42 @@ func videoRange(value string) string {
 		}
 	}
 	return fmt.Sprintf("bytes=%d-%d", first, last)
+}
+
+// fetchErrorCode returns a privacy-safe category code (no hostnames or URLs)
+// for LAN status diagnostics.
+func fetchErrorCode(err error) string {
+	if err == nil {
+		return ""
+	}
+	var dns *net.DNSError
+	var cert *tls.CertificateVerificationError
+	var timeout net.Error
+	msg := err.Error()
+	switch {
+	case errors.Is(err, errTunnelChanged):
+		return "tunnel_changed"
+	case errors.Is(err, errNoRoute):
+		return "no_route"
+	case errors.Is(err, errTooLarge):
+		return "too_large"
+	case errors.Is(err, errUnavailable):
+		return "exit_unavailable"
+	case errors.As(err, &dns), strings.HasPrefix(msg, "Ошибка DNS"):
+		return "dns_error"
+	case errors.As(err, &cert), strings.HasPrefix(msg, "Ошибка проверки сертификата TLS"):
+		return "tls_error"
+	case (errors.As(err, &timeout) && timeout.Timeout()), strings.HasPrefix(msg, "Истекло время ожидания"):
+		return "timeout"
+	case strings.Contains(msg, "Tailscale не подключён"):
+		return "not_connected"
+	case strings.Contains(msg, "укажите Exit Node"):
+		return "no_exit_node"
+	case strings.Contains(msg, "Недопустимый HTTP-запрос"):
+		return "invalid_request"
+	default:
+		return "connection_error"
+	}
 }
 
 // Never expose raw transport errors, which may contain a signed URL.

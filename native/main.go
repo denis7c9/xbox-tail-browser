@@ -18,9 +18,20 @@ import (
 var (
 	node = &tunnelManager{}
 
-	lanMu     sync.Mutex
-	lanServer *lan.Server
-	lanErrMsg string
+	lanMu          sync.Mutex
+	lanServer      *lan.Server
+	lanErrMsg      string
+	lanAddrsCached []string
+	lanAddrsAt     time.Time
+
+	uiDiagMu      sync.Mutex
+	uiStage       string
+	workerStage   string
+	uiHeartbeatAt time.Time
+	fetchCount    int64
+	fetchInflight int64
+	fetchLastCode int
+	fetchLastErr  string
 )
 
 //export ConnectV3
@@ -100,10 +111,68 @@ func StateSnapshot() *C.char {
 	return C.CString(string(b))
 }
 
+func cachedLANAddresses() []string {
+	lanMu.Lock()
+	if !lanAddrsAt.IsZero() && time.Since(lanAddrsAt) < 5*time.Second {
+		out := append([]string(nil), lanAddrsCached...)
+		lanMu.Unlock()
+		return out
+	}
+	lanMu.Unlock()
+
+	addrs := lan.LocalPrivateIPv4s()
+	lanMu.Lock()
+	lanAddrsCached = append([]string(nil), addrs...)
+	lanAddrsAt = time.Now()
+	lanMu.Unlock()
+	return addrs
+}
+
+func snapshotUIDiag() (uiSt, workerSt string, hb time.Time, count, inflight int64, lastCode int, lastErr string) {
+	uiDiagMu.Lock()
+	defer uiDiagMu.Unlock()
+	return uiStage, workerStage, uiHeartbeatAt, fetchCount, fetchInflight, fetchLastCode, fetchLastErr
+}
+
+//export RecordUIHeartbeat
+func RecordUIHeartbeat() {
+	uiDiagMu.Lock()
+	uiHeartbeatAt = time.Now().UTC()
+	uiDiagMu.Unlock()
+}
+
+//export SetUIStage
+func SetUIStage(stage *C.char) {
+	s := ""
+	if stage != nil {
+		s = strings.TrimSpace(C.GoString(stage))
+	}
+	if s == "" {
+		return
+	}
+	uiDiagMu.Lock()
+	uiStage = lan.RedactSecrets(s)
+	uiDiagMu.Unlock()
+}
+
+//export SetWorkerStage
+func SetWorkerStage(stage *C.char) {
+	s := ""
+	if stage != nil {
+		s = strings.TrimSpace(C.GoString(stage))
+	}
+	if s == "" {
+		return
+	}
+	uiDiagMu.Lock()
+	workerStage = lan.RedactSecrets(s)
+	uiDiagMu.Unlock()
+}
+
 func buildSnapshot() lan.Snapshot {
 	snap := lan.Snapshot{
 		Seq:          node.seq.Load(),
-		LANAddresses: lan.LocalPrivateIPv4s(),
+		LANAddresses: cachedLANAddresses(),
 		Tailscale:    node.Status(),
 	}
 	lanMu.Lock()
@@ -209,6 +278,16 @@ func RevokeAllTrusted() C.int {
 //export FetchV2
 func FetchV2(data *C.char, body *unsafe.Pointer, length *C.int) *C.char {
 	*body, *length = nil, 0
+	uiDiagMu.Lock()
+	fetchCount++
+	fetchInflight++
+	uiDiagMu.Unlock()
+	defer func() {
+		uiDiagMu.Lock()
+		fetchInflight--
+		uiDiagMu.Unlock()
+	}()
+
 	var r request
 	var out reply
 	err := json.Unmarshal([]byte(C.GoString(data)), &r)
@@ -216,9 +295,20 @@ func FetchV2(data *C.char, body *unsafe.Pointer, length *C.int) *C.char {
 		out, err = node.fetch(r)
 	}
 	if err != nil {
-		out = reply{Error: err.Error()}
-	} else if len(out.Body) > 0 {
-		*body, *length = C.CBytes(out.Body), C.int(len(out.Body))
+		safeErr := lan.RedactSecrets(err.Error())
+		out = reply{Error: safeErr}
+		uiDiagMu.Lock()
+		fetchLastCode = 0
+		fetchLastErr = fetchErrorCode(err)
+		uiDiagMu.Unlock()
+	} else {
+		uiDiagMu.Lock()
+		fetchLastCode = out.Status
+		fetchLastErr = ""
+		uiDiagMu.Unlock()
+		if len(out.Body) > 0 {
+			*body, *length = C.CBytes(out.Body), C.int(len(out.Body))
+		}
 	}
 	b, _ := json.Marshal(out)
 	return C.CString(string(b))

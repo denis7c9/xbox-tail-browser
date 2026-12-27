@@ -1,7 +1,9 @@
 using System;
 using System.Linq;
+using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Web.WebView2.Core;
+using Windows.Foundation;
 using Windows.Storage;
 using Windows.UI;
 using Windows.UI.Xaml;
@@ -13,14 +15,25 @@ namespace TailBrowser {
     sealed class Browser : Page {
         const string DefaultLanPort = "8744";
         const int DefaultPairWindowSec = 120;
+        const int CdpTimeoutMs = 5000;
 
         sealed class Tab {
             public WebView View;
+            public CancellationTokenSource Lifetime;
             public string Address;
             public string Status = "";
             public string PrivateOrigin;
             public long Generation;
             public bool Failed;
+
+            public void CancelLifetime() {
+                var cts = Lifetime;
+                Lifetime = null;
+                if (cts != null) {
+                    try { cts.Cancel(); } catch { }
+                    try { cts.Dispose(); } catch { }
+                }
+            }
         }
 
         readonly Tab direct = new Tab { Address = "https://okko.ru/" };
@@ -50,13 +63,18 @@ namespace TailBrowser {
         readonly StackPanel toolbar = new StackPanel { Spacing = 6, Padding = new Thickness(12) };
         readonly Grid layout = new Grid();
         readonly DispatcherTimer stateTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(400) };
+        readonly SemaphoreSlim snapshotGate = new SemaphoreSlim(1, 1);
 
         Tab active;
         bool connected, hasExit, registered, autoRecovering, hasFailure;
         bool manualSetupOpen;
         bool legacyAutoConnectPending;
         bool pcPanelVisible;
+        bool pairingOpen;
         bool lanStarted;
+        bool? lastSavedRegistered;
+        string lastSavedExit;
+        string lastGoMessage = "";
         string activeExit = "";
         string activePairId = "";
         long tunnelGeneration;
@@ -139,8 +157,14 @@ namespace TailBrowser {
             Content = layout;
 
             var settings = ApplicationData.Current.LocalSettings.Values;
-            if (settings.ContainsKey("exit")) exit.Text = settings["exit"] as string ?? "";
-            if (settings.ContainsKey("registered")) registered = true;
+            if (settings.ContainsKey("exit")) {
+                lastSavedExit = settings["exit"] as string ?? "";
+                exit.Text = lastSavedExit;
+            }
+            if (settings.ContainsKey("registered")) {
+                registered = true;
+                lastSavedRegistered = true;
+            }
             Select(direct);
 
             directTab.Click += (s, e) => Select(direct);
@@ -152,21 +176,35 @@ namespace TailBrowser {
             };
             pcSetup.Click += async (s, e) => await OpenPcSetup();
             pcReopen.Click += async (s, e) => await OpenPcSetup();
-            pcClose.Click += (s, e) => ClosePcSetup();
-            pcRevoke.Click += (s, e) => RequestOrConfirmRevoke();
-            pairApprove.Click += (s, e) => ApproveActivePair();
-            pairReject.Click += (s, e) => RejectActivePair();
+            pcClose.Click += async (s, e) => await ClosePcSetup();
+            pcRevoke.Click += async (s, e) => await RequestOrConfirmRevoke();
+            pairApprove.Click += async (s, e) => await ApproveActivePair();
+            pairReject.Click += async (s, e) => await RejectActivePair();
             okko.Click += async (s, e) => await Shortcut(direct, "https://okko.ru/");
             youtube.Click += async (s, e) => await Shortcut(tunnel, "https://www.youtube.com/");
             connect.Click += async (s, e) => await ConnectNode();
             repair.Click += async (s, e) => await RepairTunnel();
             stateTimer.Tick += (s, e) => PollState();
             Loaded += async (s, e) => await OnLoaded();
-            Unloaded += (s, e) => stateTimer.Stop();
+            Unloaded += (s, e) => {
+                stateTimer.Stop();
+                tunnel.CancelLifetime();
+                direct.CancelLifetime();
+            };
             open.Click += async (s, e) => await Navigate();
             address.KeyDown += async (s, e) => {
                 if (e.Key == Windows.System.VirtualKey.Enter) await Navigate();
             };
+        }
+
+        void CloseTabView(Tab tab) {
+            tab.CancelLifetime();
+            if (tab.View != null) {
+                var view = tab.View;
+                tab.View = null;
+                try { layout.Children.Remove(view); } catch { }
+                try { view.Close(); } catch { Bridge.TraceUI("CloseTabView:CloseError"); }
+            }
         }
 
         async Task OnLoaded() {
@@ -183,7 +221,7 @@ namespace TailBrowser {
                     pcInfo.Text = "Ошибка запуска LAN-управления: " + ex.Message;
                 }
             }
-            RefreshSnapshot(true);
+            await RefreshSnapshotAsync(true, true);
             stateTimer.Start();
             if (!connected && (registered || hadLegacyRegistered)) await ConnectNode();
             legacyAutoConnectPending = false;
@@ -191,12 +229,23 @@ namespace TailBrowser {
 
         void UpdateVisibility() {
             bool onTunnel = active == tunnel;
-            setup.Visibility = onTunnel && (!hasExit || manualSetupOpen || !registered) ? Visibility.Visible : Visibility.Collapsed;
-            key.Visibility = registered ? Visibility.Collapsed : Visibility.Visible;
+            var setupVis = onTunnel && (!hasExit || manualSetupOpen || !registered) ? Visibility.Visible : Visibility.Collapsed;
+            if (setup.Visibility != setupVis) setup.Visibility = setupVis;
+            var keyVis = registered ? Visibility.Collapsed : Visibility.Visible;
+            if (key.Visibility != keyVis) key.Visibility = keyVis;
             // Manual retry must be available on Xbox both before first connect and after a drop.
             bool showRepair = onTunnel && (connected || registered || hasFailure || autoRecovering);
-            repair.Visibility = showRepair ? Visibility.Visible : Visibility.Collapsed;
-            pcPanel.Visibility = pcPanelVisible ? Visibility.Visible : Visibility.Collapsed;
+            var repairVis = showRepair ? Visibility.Visible : Visibility.Collapsed;
+            if (repair.Visibility != repairVis) repair.Visibility = repairVis;
+            var pcVis = pcPanelVisible ? Visibility.Visible : Visibility.Collapsed;
+            if (pcPanel.Visibility != pcVis) pcPanel.Visibility = pcVis;
+        }
+
+        static void SetMutedSafe(Tab tab, bool muted) {
+            try {
+                if (!tab.Failed && tab.View != null && tab.View.CoreWebView2 != null)
+                    tab.View.CoreWebView2.IsMuted = muted;
+            } catch { }
         }
 
         void Select(Tab tab) {
@@ -205,15 +254,13 @@ namespace TailBrowser {
                 active.Address = address.Text;
                 if (active.View != null) {
                     active.View.Visibility = Visibility.Collapsed;
-                    if (!active.Failed && active.View.CoreWebView2 != null)
-                        active.View.CoreWebView2.IsMuted = true;
+                    SetMutedSafe(active, true);
                 }
             }
             active = tab;
             if (tab.View != null) {
                 tab.View.Visibility = Visibility.Visible;
-                if (!tab.Failed && tab.View.CoreWebView2 != null)
-                    tab.View.CoreWebView2.IsMuted = false;
+                SetMutedSafe(tab, false);
             }
             directTab.Content = tab == direct ? "● Напрямую" : "Напрямую";
             tunnelTab.Content = tab == tunnel ? "● Tailscale" : "Tailscale";
@@ -237,77 +284,95 @@ namespace TailBrowser {
             } catch (Exception ex) {
                 pcInfo.Text = "Ошибка сопряжения: " + ex.Message;
             }
-            RefreshSnapshot(true);
+            await RefreshSnapshotAsync(true, false);
         }
 
-        void ClosePcSetup() {
-            try { Bridge.ClosePairingWindow(); } catch { }
+        async Task ClosePcSetup() {
             pcPanelVisible = false;
+            pairingOpen = false;
             activePairId = "";
             UpdateVisibility();
+            try { await Task.Run(Bridge.ClosePairingWindow); } catch { }
         }
 
-        void ApproveActivePair() {
-            if (string.IsNullOrEmpty(activePairId)) return;
-            try { Bridge.ApprovePair(activePairId); } catch { }
+        async Task ApproveActivePair() {
+            var id = activePairId;
+            if (string.IsNullOrEmpty(id)) return;
             activePairId = "";
-            RefreshSnapshot(true);
+            try { await Task.Run(() => Bridge.ApprovePair(id)); } catch { }
+            await RefreshSnapshotAsync(true, false);
         }
 
-        void RejectActivePair() {
-            if (string.IsNullOrEmpty(activePairId)) return;
-            try { Bridge.RejectPair(activePairId); } catch { }
+        async Task RejectActivePair() {
+            var id = activePairId;
+            if (string.IsNullOrEmpty(id)) return;
             activePairId = "";
-            RefreshSnapshot(true);
+            try { await Task.Run(() => Bridge.RejectPair(id)); } catch { }
+            await RefreshSnapshotAsync(true, false);
         }
 
-        void RequestOrConfirmRevoke() {
+        async Task RequestOrConfirmRevoke() {
             if (DateTime.UtcNow <= revokeConfirmUntil) {
                 revokeConfirmUntil = DateTime.MinValue;
                 int revoked = -1;
-                try { revoked = Bridge.RevokeAll(); } catch { }
+                try { revoked = await Task.Run(Bridge.RevokeAll); } catch { }
                 pcRevoke.Content = "Отозвать доверенные ПК";
                 Report(tunnel, revoked >= 0
                     ? "Доверие отозвано (" + revoked + " ПК). Для нового подключения нажмите «Настроить с ПК»."
                     : "Не удалось отозвать доверенные ПК.");
-                RefreshSnapshot(true);
+                await RefreshSnapshotAsync(true, false);
                 return;
             }
             revokeConfirmUntil = DateTime.UtcNow.AddSeconds(6);
             pcRevoke.Content = "Подтвердить отзыв всех ПК";
         }
 
-        void PollState() {
+        async void PollState() {
             tickCount++;
+            // Record UI timer heartbeat unconditionally so a live UI is never masked
+            // by an in-flight snapshot, and a frozen UI stops advancing ui_heartbeat_at.
+            if (tickCount % 5 == 0) Bridge.HeartbeatUI();
             if (revokeConfirmUntil != DateTime.MinValue && DateTime.UtcNow > revokeConfirmUntil) {
                 revokeConfirmUntil = DateTime.MinValue;
                 pcRevoke.Content = trustedCount > 0
                     ? "Отозвать доверенные ПК (" + trustedCount + ")"
                     : "Отозвать доверенные ПК";
             }
+            if (!snapshotGate.Wait(0)) return;
             try {
-                ulong seq = Bridge.SnapshotSeq();
-                bool forceTick = pcPanelVisible && (tickCount % 3 == 0);
-                if (seq != lastSeq || forceTick) RefreshSnapshot(false);
+                bool forceTick = pcPanelVisible && pairingOpen && (tickCount % 3 == 0);
+                ulong seq = await Task.Run(Bridge.SnapshotSeq);
+                if (seq != lastSeq || forceTick) {
+                    var snap = await Task.Run(Bridge.Snapshot);
+                    if (snap != null && snap.Seq >= lastSeq) {
+                        lastSeq = snap.Seq;
+                        ApplySnapshot(snap, false);
+                    }
+                }
             } catch { }
+            finally { snapshotGate.Release(); }
         }
 
-        void RefreshSnapshot(bool force) {
+        async Task RefreshSnapshotAsync(bool force, bool forceStatus) {
+            await snapshotGate.WaitAsync();
             try {
-                var snap = Bridge.Snapshot();
-                if (snap == null) return;
-                if (!force && snap.Seq == lastSeq && !pcPanelVisible) return;
+                var snap = await Task.Run(Bridge.Snapshot);
+                if (snap == null || snap.Seq < lastSeq) return;
+                if (!force && snap.Seq == lastSeq && !(pcPanelVisible && pairingOpen)) return;
                 lastSeq = snap.Seq;
-                ApplySnapshot(snap);
+                ApplySnapshot(snap, forceStatus);
             } catch { }
+            finally { snapshotGate.Release(); }
         }
 
-        void ApplySnapshot(UiSnapshot snap) {
+        void ApplySnapshot(UiSnapshot snap, bool forceStatus) {
             trustedCount = snap.TrustedCount;
+            pairingOpen = snap.PairingOpen;
             if (revokeConfirmUntil == DateTime.MinValue) {
-                pcRevoke.Content = trustedCount > 0
+                string label = trustedCount > 0
                     ? "Отозвать доверенные ПК (" + trustedCount + ")"
                     : "Отозвать доверенные ПК";
+                if ((pcRevoke.Content as string) != label) pcRevoke.Content = label;
             }
 
             if (snap.PendingPair != null && !string.IsNullOrEmpty(snap.PendingPair.Id)) {
@@ -320,23 +385,23 @@ namespace TailBrowser {
                 pairConfirmCard.Visibility = Visibility.Visible;
             } else {
                 activePairId = "";
-                pairConfirmCard.Visibility = Visibility.Collapsed;
+                if (pairConfirmCard.Visibility != Visibility.Collapsed)
+                    pairConfirmCard.Visibility = Visibility.Collapsed;
             }
 
             if (snap.LANReady) {
                 string addrs = (snap.LANAddresses != null && snap.LANAddresses.Length > 0)
                     ? string.Join(", ", snap.LANAddresses.Select(a => a + ":" + snap.LANPort))
                     : "локальный IPv4 не найден — проверьте сеть в системных настройках Xbox";
-                pcInfo.Text =
+                string infoText =
                     "Управление с ПК (LAN TLS 1.3): " + addrs + "\n" +
                     "Отпечаток Xbox: " + (snap.CertFingerprint ?? "—") + "  •  Доверенных ПК: " + snap.TrustedCount;
-                if (snap.PairingOpen && !string.IsNullOrEmpty(snap.PairingCode)) {
-                    pcCode.Text = "Код сопряжения: " + snap.PairingCode + "  (осталось " + snap.PairingRemainingSec + " с)";
-                    pcCode.Visibility = Visibility.Visible;
-                } else {
-                    pcCode.Text = "Окно сопряжения закрыто. Нажмите «Новый код (120 с)», чтобы подключить новый ПК.";
-                    pcCode.Visibility = Visibility.Visible;
-                }
+                if (pcInfo.Text != infoText) pcInfo.Text = infoText;
+                string codeText = (snap.PairingOpen && !string.IsNullOrEmpty(snap.PairingCode))
+                    ? "Код сопряжения: " + snap.PairingCode + "  (осталось " + snap.PairingRemainingSec + " с)"
+                    : "Окно сопряжения закрыто. Нажмите «Новый код (120 с)», чтобы подключить новый ПК.";
+                if (pcCode.Text != codeText) pcCode.Text = codeText;
+                if (pcCode.Visibility != Visibility.Visible) pcCode.Visibility = Visibility.Visible;
             } else if (!string.IsNullOrEmpty(snap.LANError)) {
                 pcInfo.Text = "LAN-управление недоступно: " + snap.LANError;
                 pcCode.Visibility = Visibility.Collapsed;
@@ -347,15 +412,24 @@ namespace TailBrowser {
                 var settings = ApplicationData.Current.LocalSettings.Values;
                 registered = ts.Registered;
                 if (registered) {
-                    settings["registered"] = true;
+                    if (lastSavedRegistered != true) {
+                        settings["registered"] = true;
+                        lastSavedRegistered = true;
+                    }
                 } else if (ts.FailureKind == "registration_required" || ts.FailureKind == "auth_failed" || !legacyAutoConnectPending) {
-                    settings.Remove("registered");
+                    if (lastSavedRegistered != false) {
+                        settings.Remove("registered");
+                        lastSavedRegistered = false;
+                    }
                 }
                 string snapExit = ts.ExitIP ?? "";
                 if (snapExit != activeExit) {
                     activeExit = snapExit;
                     hasExit = snapExit.Length > 0;
-                    settings["exit"] = snapExit;
+                    if (lastSavedExit != snapExit) {
+                        settings["exit"] = snapExit;
+                        lastSavedExit = snapExit;
+                    }
                     if (exit.FocusState == FocusState.Unfocused) exit.Text = snapExit;
                 } else {
                     hasExit = ts.HasExit;
@@ -364,11 +438,7 @@ namespace TailBrowser {
                 // If a PC CLI setup/exit-node switch changed generation, tear down the old
                 // tunnel WebView so stale requests cannot leak across exit nodes.
                 if (ts.Generation != tunnelGeneration) {
-                    if (tunnel.View != null) {
-                        layout.Children.Remove(tunnel.View);
-                        tunnel.View.Close();
-                        tunnel.View = null;
-                    }
+                    CloseTabView(tunnel);
                     tunnelGeneration = ts.Generation;
                 }
 
@@ -380,7 +450,10 @@ namespace TailBrowser {
                 if (!string.IsNullOrEmpty(ts.Hint)) {
                     combined = combined.Length > 0 ? combined + " " + ts.Hint : ts.Hint;
                 }
-                if (combined.Length > 0) Report(tunnel, combined);
+                if (combined.Length > 0 && (forceStatus || combined != lastGoMessage)) {
+                    lastGoMessage = combined;
+                    Report(tunnel, combined);
+                }
             }
 
             UpdateVisibility();
@@ -399,11 +472,11 @@ namespace TailBrowser {
             Report(tunnel, "Восстанавливаю соединение Tailscale…");
             try {
                 string error = await Task.Run(Bridge.Repair);
-                RefreshSnapshot(true);
+                await RefreshSnapshotAsync(true, true);
                 if (error.Length > 0) {
                     hasFailure = true;
                     Report(tunnel, error);
-                } else if (string.IsNullOrEmpty(tunnel.Status)) {
+                } else if (string.IsNullOrEmpty(tunnel.Status) || tunnel.Status == "Восстанавливаю соединение Tailscale…") {
                     Report(tunnel,
                         (hasExit ? "Exit Node отвечает. " : "Соединения Tailscale обновлены. ") +
                         "Если страница не загрузилась, нажмите «Открыть».");
@@ -426,24 +499,23 @@ namespace TailBrowser {
             try {
                 connected = hasExit = false;
                 tunnelGeneration = 0;
-                if (tunnel.View != null) {
-                    layout.Children.Remove(tunnel.View);
-                    tunnel.View.Close();
-                    tunnel.View = null;
-                }
+                CloseTabView(tunnel);
                 var path = ApplicationData.Current.LocalFolder.Path;
                 Report(tunnel, "Подключение к Tailscale (ожидание сети до 30 с)…");
                 long generation = 0;
                 string error = await Task.Run(() => Bridge.Connect(path, secret, ip, out generation));
-                RefreshSnapshot(true);
+                await RefreshSnapshotAsync(true, true);
                 if (error.Length != 0) {
                     hasFailure = true;
-                    if (string.IsNullOrEmpty(tunnel.Status)) Report(tunnel, error);
+                    if (string.IsNullOrEmpty(tunnel.Status) || tunnel.Status.StartsWith("Подключение к Tailscale"))
+                        Report(tunnel, error);
                     return;
                 }
                 var settings = ApplicationData.Current.LocalSettings.Values;
                 settings["registered"] = true;
                 settings["exit"] = ip;
+                lastSavedRegistered = true;
+                lastSavedExit = ip;
                 registered = true;
                 activeExit = ip;
                 hasExit = ip.Length > 0;
@@ -451,7 +523,7 @@ namespace TailBrowser {
                 tunnelGeneration = generation;
                 connected = true;
                 hasFailure = false;
-                if (string.IsNullOrEmpty(tunnel.Status)) {
+                if (string.IsNullOrEmpty(tunnel.Status) || tunnel.Status.StartsWith("Подключение к Tailscale")) {
                     Report(tunnel, hasExit ? "Подключено через " + ip + ". Нажмите «Открыть»." :
                         "Подключено только к tailnet. Для YouTube укажите Exit Node и подключитесь снова.");
                 }
@@ -476,6 +548,13 @@ namespace TailBrowser {
         static bool Valid(Uri uri) =>
             (uri.Scheme == "https" || uri.Scheme == "http") && uri.UserInfo.Length == 0;
 
+        static async Task<string> WithTimeout(IAsyncOperation<string> op, int timeoutMs, string label) {
+            var task = op.AsTask();
+            var done = await Task.WhenAny(task, Task.Delay(timeoutMs));
+            if (done != task) throw new TimeoutException("Таймаут " + label + " (" + timeoutMs + " мс)");
+            return await task;
+        }
+
         async Task Navigate() {
             if (!open.IsEnabled) return;
             var tab = active;
@@ -495,30 +574,39 @@ namespace TailBrowser {
             try {
                 string origin = local ? target.GetLeftPart(UriPartial.Authority) : null;
                 long generation = tab == tunnel ? tunnelGeneration : 0;
-                if (tab.View == null || tab.Failed || tab.PrivateOrigin != origin || tab.Generation != generation) {
-                    if (tab.View != null) {
-                        layout.Children.Remove(tab.View);
-                        tab.View.Close();
-                    }
+                if (tab.View == null || tab.Failed || tab.Lifetime == null || tab.PrivateOrigin != origin || tab.Generation != generation) {
+                    CloseTabView(tab);
                     tab.PrivateOrigin = origin;
                     tab.Generation = generation;
                     tab.Failed = true;
+                    tab.Lifetime = new CancellationTokenSource();
                     tab.View = new WebView();
                     Grid.SetRow(tab.View, 1);
                     layout.Children.Add(tab.View);
+                    Bridge.TraceUI(tab == tunnel ? "Navigate:Tunnel:EnsureWV2" : "Navigate:Direct:EnsureWV2");
                     await tab.View.EnsureCoreWebView2Async();
-                    await Configure(tab, tab.View.CoreWebView2, origin, generation);
+                    Bridge.TraceUI(tab == tunnel ? "Navigate:Tunnel:Configure" : "Navigate:Direct:Configure");
+                    await Configure(tab, tab.View.CoreWebView2, origin, generation, tab.Lifetime.Token);
                     tab.Failed = false;
                 }
                 Report(tab, tab == direct ? "Напрямую" : local ? "Внутри tailnet" : "Exit Node " + activeExit);
+                Bridge.TraceUI(tab == tunnel ? "Navigate:Tunnel:Go" : "Navigate:Direct:Go");
                 tab.View.CoreWebView2.Navigate(target.AbsoluteUri);
-            } catch (Exception ex) { Report(tab, ex.Message); }
-            finally { open.IsEnabled = true; }
+                Bridge.TraceUI(tab == tunnel ? "Navigate:Tunnel:Started" : "Navigate:Direct:Started");
+            } catch (Exception ex) {
+                Bridge.TraceUI("Navigate:Error");
+                Report(tab, ex.Message);
+            } finally { open.IsEnabled = true; }
         }
 
-        async Task Configure(Tab tab, CoreWebView2 core, string origin, long generation) {
+        async Task Configure(Tab tab, CoreWebView2 core, string origin, long generation, CancellationToken ct) {
+            var owner = tab.View;
             core.NewWindowRequested += (s, e) => { e.Handled = true; };
             core.NavigationStarting += (s, e) => {
+                if (ct.IsCancellationRequested || tab.View != owner) {
+                    e.Cancel = true;
+                    return;
+                }
                 if (!Uri.TryCreate(e.Uri, UriKind.Absolute, out var u) || !Valid(u) ||
                     (origin != null ? u.GetLeftPart(UriPartial.Authority) != origin : IsTailHost(u))) {
                     e.Cancel = true;
@@ -532,26 +620,45 @@ namespace TailBrowser {
                 // Service/shared worker filters are profile-wide and could capture
                 // Okko requests from the direct tab. Intercept this document only.
                 try {
-                    await core.CallDevToolsProtocolMethodAsync("Network.enable", "{}");
-                    await core.CallDevToolsProtocolMethodAsync("Network.setBypassServiceWorker", "{\"bypass\":true}");
-                    await core.CallDevToolsProtocolMethodAsync("Network.setCacheDisabled", "{\"cacheDisabled\":true}");
+                    Bridge.TraceUI("Configure:CDP:Network.enable");
+                    await WithTimeout(core.CallDevToolsProtocolMethodAsync("Network.enable", "{}"), CdpTimeoutMs, "CDP Network.enable");
+                    Bridge.TraceUI("Configure:CDP:BypassSW");
+                    await WithTimeout(core.CallDevToolsProtocolMethodAsync("Network.setBypassServiceWorker", "{\"bypass\":true}"), CdpTimeoutMs, "CDP BypassSW");
+                    Bridge.TraceUI("Configure:CDP:CacheDisabled");
+                    await WithTimeout(core.CallDevToolsProtocolMethodAsync("Network.setCacheDisabled", "{\"cacheDisabled\":true}"), CdpTimeoutMs, "CDP CacheDisabled");
                 } catch (Exception ex) {
+                    Bridge.TraceUI("Configure:CDP:Error");
                     throw new InvalidOperationException("Не удалось настроить сеть WebView2 для Tailscale. " + ex.Message, ex);
                 }
+                Bridge.TraceUI("Configure:Filter");
                 foreach (string filter in new[] { "https://*", "http://*" })
                     core.AddWebResourceRequestedFilter(filter, CoreWebView2WebResourceContext.All,
                         CoreWebView2WebResourceRequestSourceKinds.Document);
-                var owner = tab.View;
-                core.WebResourceRequested += (s, e) => Bridge.Forward(core, e, origin, generation,
-                    () => tab.View == owner && tunnelGeneration == generation, msg => Report(tab, msg));
+                bool ownerClosed = false;
+                Action abortOwner = () => {
+                    if (ownerClosed) return;
+                    ownerClosed = true;
+                    if (tab.View == owner) {
+                        CloseTabView(tab);
+                        tab.Failed = true;
+                    } else {
+                        try { layout.Children.Remove(owner); } catch { }
+                        try { owner.Close(); } catch { Bridge.TraceUI("AbortOwner:CloseError"); }
+                    }
+                };
+                core.WebResourceRequested += (s, e) => Bridge.Forward(core, e, origin, generation, ct,
+                    () => tab.View == owner && tunnelGeneration == generation, abortOwner, msg => Report(tab, msg));
+                Bridge.TraceUI("Configure:Tunnel:Done");
             }
             core.IsMuted = tab != active;
             core.ContainsFullScreenElementChanged += (s, e) => {
-                if (active == tab)
+                if (!ct.IsCancellationRequested && tab.View == owner && active == tab)
                     toolbar.Visibility = core.ContainsFullScreenElement ? Visibility.Collapsed : Visibility.Visible;
             };
             core.ProcessFailed += (s, e) => {
+                if (ct.IsCancellationRequested || tab.View != owner) return;
                 tab.Failed = true;
+                tab.CancelLifetime();
                 if (active == tab) toolbar.Visibility = Visibility.Visible;
                 Report(tab, "Сбой WebView. Нажмите «Открыть» для перезапуска.");
             };

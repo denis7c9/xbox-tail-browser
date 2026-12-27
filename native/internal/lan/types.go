@@ -48,6 +48,13 @@ type TailscaleStatus struct {
 	RecoveryAttempt int       `json:"recovery_attempt,omitempty"`
 	RecoveryMax     int       `json:"recovery_max,omitempty"`
 	AutoRecovering  bool      `json:"auto_recovering,omitempty"`
+	UIStage         string    `json:"ui_stage,omitempty"`
+	WorkerStage     string    `json:"worker_stage,omitempty"`
+	UIHeartbeatAt   time.Time `json:"ui_heartbeat_at,omitempty"`
+	FetchCount      int64     `json:"fetch_count,omitempty"`
+	FetchInflight   int64     `json:"fetch_inflight,omitempty"`
+	FetchLastStatus int       `json:"fetch_last_status,omitempty"`
+	FetchLastError  string    `json:"fetch_last_error,omitempty"`
 	UpdatedAt       time.Time `json:"updated_at"`
 }
 

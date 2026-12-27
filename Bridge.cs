@@ -3,11 +3,13 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
+using System.Runtime.InteropServices.WindowsRuntime;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Web.WebView2.Core;
 using Newtonsoft.Json;
+using Windows.Storage.Streams;
 
 namespace TailBrowser {
     sealed class PendingPairView {
@@ -67,6 +69,12 @@ namespace TailBrowser {
         [DllImport("tailbridge.dll", CallingConvention = CallingConvention.Cdecl)]
         static extern IntPtr StateSnapshot();
         [DllImport("tailbridge.dll", CallingConvention = CallingConvention.Cdecl)]
+        static extern void RecordUIHeartbeat();
+        [DllImport("tailbridge.dll", CallingConvention = CallingConvention.Cdecl)]
+        static extern void SetUIStage(byte[] stage);
+        [DllImport("tailbridge.dll", CallingConvention = CallingConvention.Cdecl)]
+        static extern void SetWorkerStage(byte[] stage);
+        [DllImport("tailbridge.dll", CallingConvention = CallingConvention.Cdecl)]
         static extern IntPtr OpenPairing(int ttlSeconds);
         [DllImport("tailbridge.dll", CallingConvention = CallingConvention.Cdecl)]
         static extern void ClosePairing();
@@ -92,6 +100,15 @@ namespace TailBrowser {
             var json = TakeString(StateSnapshot());
             return JsonConvert.DeserializeObject<UiSnapshot>(json) ?? new UiSnapshot();
         }
+        public static void HeartbeatUI() {
+            try { RecordUIHeartbeat(); } catch { }
+        }
+        public static void TraceUI(string stage) {
+            try { SetUIStage(Utf8(stage ?? "")); } catch { }
+        }
+        public static void TraceWorker(string stage) {
+            try { SetWorkerStage(Utf8(stage ?? "")); } catch { }
+        }
         public static string OpenPairingWindow(int ttlSeconds) => TakeString(OpenPairing(ttlSeconds));
         public static void ClosePairingWindow() => ClosePairing();
         public static bool ApprovePair(string pairId) => ApprovePairing(Utf8(pairId)) == 1;
@@ -116,6 +133,14 @@ namespace TailBrowser {
             public byte[] Body { get; set; }
         }
 
+        sealed class ResponseData {
+            public IRandomAccessStream Stream;
+            public int Status;
+            public string Reason;
+            public string Headers;
+            public string ErrorMessage;
+        }
+
         static Reply Fetch(object payload) {
             var ptr = FetchV2(Utf8(JsonConvert.SerializeObject(payload)), out var body, out var length);
             try {
@@ -130,66 +155,176 @@ namespace TailBrowser {
             } finally { if (body != IntPtr.Zero) Release(body); }
         }
 
+        // Use a native agile WinRT InMemoryRandomAccessStream instead of
+        // MemoryStream.AsRandomAccessStream() (managed CCW adapter) so WebView2's
+        // background network thread never deadlocks marshaling reads back to the UWP UI thread.
+        static async Task<IRandomAccessStream> ToWinRtStreamAsync(byte[] data) {
+            var stream = new InMemoryRandomAccessStream();
+            if (data != null && data.Length > 0) {
+                await stream.WriteAsync(data.AsBuffer()).AsTask().ConfigureAwait(false);
+            }
+            stream.Seek(0);
+            return stream;
+        }
+
+        static bool TrySetFallback502(CoreWebView2Environment env, CoreWebView2WebResourceRequestedEventArgs e, IRandomAccessStream stream) {
+            if (env == null) return false;
+            try {
+                e.Response = env.CreateWebResourceResponse(stream, 502, "Tunnel error", "Content-Type: text/plain; charset=utf-8");
+                return true;
+            } catch {
+                try {
+                    var empty = new InMemoryRandomAccessStream();
+                    empty.Seek(0);
+                    e.Response = env.CreateWebResourceResponse(empty, 502, "Tunnel error", "");
+                    return true;
+                } catch {
+                    return false;
+                }
+            }
+        }
+
         public static async void Forward(CoreWebView2 core, CoreWebView2WebResourceRequestedEventArgs e,
-            string origin, long generation, Func<bool> current, Action<string> report) {
+            string origin, long generation, CancellationToken ct, Func<bool> current, Action abortOwner, Action<string> report) {
+            bool aborted = false;
+            Action abortOnce = () => {
+                if (aborted || abortOwner == null) return;
+                aborted = true;
+                try {
+                    abortOwner();
+                } catch {
+                    TraceUI("Forward:AbortError");
+                }
+            };
             // A renderer can exit while setting the response or completing the deferral.
             try {
                 var pending = e.GetDeferral();
+                CoreWebView2Environment environment = null;
+                bool hasResponse = false;
                 try {
-                    await Respond(core, e, origin, generation, current, report);
-                } finally { pending.Complete(); }
+                    TraceUI("Forward:Enter");
+                    environment = core.Environment;
+                    // Fail closed BEFORE any risky COM/header/content read so pending.Complete()
+                    // can NEVER release a live request without e.Response (no direct network fallback).
+                    hasResponse = TrySetFallback502(environment, e, null);
+                    if (!hasResponse) {
+                        TraceUI("Forward:FallbackFailed");
+                        if (current()) report("Не удалось заблокировать прямой запрос WebView2 — вкладка закрыта.");
+                        abortOnce();
+                        return;
+                    }
+                    if (!current() || ct.IsCancellationRequested) return;
+
+                    var req = e.Request;
+                    var ctx = e.ResourceContext;
+                    string method = req.Method;
+                    string uri = req.Uri;
+                    var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                    foreach (var header in req.Headers) headers[header.Key] = header.Value;
+                    bool media = ctx == CoreWebView2WebResourceContext.Media || headers.ContainsKey("Range");
+                    IRandomAccessStream content = req.Content;
+
+                    // Explicit Task.Run guarantees semaphore wait, POST body read, FetchV2,
+                    // and WinRT stream building always run off the UWP UI thread.
+                    var result = await Task.Run(() =>
+                        RespondOffUIAsync(method, uri, headers, content, media, origin, generation, ct));
+
+                    if (result != null && current() && !ct.IsCancellationRequested) {
+                        if (!string.IsNullOrEmpty(result.ErrorMessage) &&
+                            (ctx == CoreWebView2WebResourceContext.Document || media)) {
+                            report(result.ErrorMessage);
+                        }
+                        TraceUI("Forward:SetResponse");
+                        try {
+                            e.Response = environment.CreateWebResourceResponse(
+                                result.Stream, result.Status, result.Reason, result.Headers);
+                            hasResponse = true;
+                        } catch (Exception rex) {
+                            TraceUI("Forward:SetResponseError");
+                            if (ctx == CoreWebView2WebResourceContext.Document || media)
+                                report("Сбой ответа WebView2: " + rex.Message);
+                            hasResponse = TrySetFallback502(environment, e, null);
+                            if (!hasResponse) abortOnce();
+                        }
+                    }
+                } catch (Exception ex) {
+                    TraceUI("Forward:InnerException");
+                    if (!hasResponse) hasResponse = TrySetFallback502(environment, e, null);
+                    if (!hasResponse) abortOnce();
+                    if (current()) report("Сбой WebView2 при передаче ответа. " + ex.Message);
+                } finally {
+                    if (!hasResponse) abortOnce();
+                    TraceUI("Forward:BeforeComplete");
+                    pending.Complete();
+                    TraceUI("Forward:AfterComplete");
+                }
             } catch (Exception ex) {
+                TraceUI("Forward:OuterException");
+                abortOnce();
                 if (current()) report("Сбой WebView2 при передаче ответа. " + ex.Message);
             }
         }
 
-        static async Task Respond(CoreWebView2 core, CoreWebView2WebResourceRequestedEventArgs e,
-            string origin, long generation, Func<bool> current, Action<string> report) {
-            var environment = core.Environment;
-            var media = e.ResourceContext == CoreWebView2WebResourceContext.Media ||
-                e.Request.Headers.Contains("Range");
+        static async Task<ResponseData> RespondOffUIAsync(string method, string uri,
+            Dictionary<string, string> headers, IRandomAccessStream content, bool media,
+            string origin, long generation, CancellationToken ct) {
             var slots = media ? mediaTransfers : transfers;
-            await slots.WaitAsync();
+            await slots.WaitAsync(ct).ConfigureAwait(false);
             try {
-                if (!current()) return;
-                var req = e.Request;
-                if (origin != null && new Uri(req.Uri).GetLeftPart(UriPartial.Authority) != origin)
+                ct.ThrowIfCancellationRequested();
+                if (origin != null && new Uri(uri).GetLeftPart(UriPartial.Authority) != origin)
                     throw new IOException("Внешний ресурс заблокирован");
+
                 byte[] body = null;
-                if (req.Content != null) {
-                    using (var input = req.Content.AsStreamForRead())
+                if (content != null) {
+                    using (var input = content.AsStreamForRead())
                     using (var buffer = new MemoryStream()) {
                         var chunk = new byte[8192];
                         int read;
-                        while ((read = await input.ReadAsync(chunk, 0, chunk.Length)) > 0) {
+                        while ((read = await input.ReadAsync(chunk, 0, chunk.Length, ct).ConfigureAwait(false)) > 0) {
                             if (buffer.Length + read > 1024 * 1024) throw new IOException("Запрос больше 1 МиБ");
                             buffer.Write(chunk, 0, read);
                         }
                         body = buffer.ToArray();
                     }
                 }
-                if (!current()) return;
-                var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-                foreach (var header in req.Headers) headers[header.Key] = header.Value;
+                ct.ThrowIfCancellationRequested();
+
                 var payload = new {
-                    Method = req.Method,
-                    URL = req.Uri,
+                    Method = method,
+                    URL = uri,
                     Headers = headers,
                     Body = body,
                     Private = origin != null,
                     Generation = generation
                 };
-                var reply = await Task.Run(() => Fetch(payload));
-                if (!current()) return;
+                TraceWorker("Worker:FetchStart");
+                var reply = Fetch(payload);
+                ct.ThrowIfCancellationRequested();
+
+                TraceWorker("Worker:StreamBuild");
+                var stream = await ToWinRtStreamAsync(reply.Body).ConfigureAwait(false);
                 var lines = reply.Headers.SelectMany(h => h.Value.Select(v => h.Key + ": " + v));
-                e.Response = environment.CreateWebResourceResponse(
-                    new MemoryStream(reply.Body).AsRandomAccessStream(), reply.Status, "Response", string.Join("\r\n", lines));
+                TraceWorker("Worker:Ready");
+                return new ResponseData {
+                    Stream = stream,
+                    Status = reply.Status,
+                    Reason = "OK",
+                    Headers = string.Join("\r\n", lines)
+                };
+            } catch (OperationCanceledException) {
+                return null;
             } catch (Exception ex) {
-                if (!current()) return;
-                if (e.ResourceContext == CoreWebView2WebResourceContext.Document || media) report(ex.Message);
-                e.Response = environment.CreateWebResourceResponse(
-                    new MemoryStream(Encoding.UTF8.GetBytes(ex.Message)).AsRandomAccessStream(),
-                    502, "Tunnel error", "Content-Type: text/plain; charset=utf-8");
+                if (ct.IsCancellationRequested) return null;
+                TraceWorker("Worker:FetchError");
+                var errStream = await ToWinRtStreamAsync(Encoding.UTF8.GetBytes(ex.Message)).ConfigureAwait(false);
+                return new ResponseData {
+                    Stream = errStream,
+                    Status = 502,
+                    Reason = "Tunnel error",
+                    Headers = "Content-Type: text/plain; charset=utf-8",
+                    ErrorMessage = ex.Message
+                };
             } finally { slots.Release(); }
         }
     }

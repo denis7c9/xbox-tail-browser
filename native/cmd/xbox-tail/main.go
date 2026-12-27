@@ -940,6 +940,10 @@ func cmdStatus(ctx context.Context, opts cliOptions, args []string, stdout, stde
 	if st.Hint != "" {
 		fmt.Fprintf(stdout, "Подсказка:      %s\n", lan.RedactSecrets(st.Hint))
 	}
+	if st.UIStage != "" || st.WorkerStage != "" || st.FetchCount > 0 {
+		fmt.Fprintf(stdout, "UI/Fetch:       ui=%s worker=%s fetch=%d (inflight=%d last=%d err=%s)\n",
+			st.UIStage, st.WorkerStage, st.FetchCount, st.FetchInflight, st.FetchLastStatus, st.FetchLastError)
+	}
 	return exitOK
 }
 
