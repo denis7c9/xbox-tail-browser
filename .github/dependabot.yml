@@ -1,0 +1,52 @@
+version: 2
+updates:
+  - package-ecosystem: gomod
+    directory: "/native"
+    schedule:
+      interval: weekly
+    # Свежий релиз пакета не предлагаем неделю: скомпрометированные версии
+    # обычно откатывают за часы или дни.
+    cooldown:
+      default-days: 7
+    allow:
+      - dependency-type: all
+    groups:
+      # Один PR на безопасные minor/patch обновления, отдельный PR на каждый major.
+      minor-and-patch:
+        update-types:
+          - minor
+          - patch
+
+  - package-ecosystem: nuget
+    directory: "/"
+    schedule:
+      interval: weekly
+    # Свежий релиз пакета не предлагаем неделю: скомпрометированные версии
+    # обычно откатывают за часы или дни.
+    cooldown:
+      default-days: 7
+    allow:
+      - dependency-type: all
+    groups:
+      # Один PR на безопасные minor/patch обновления, отдельный PR на каждый major.
+      minor-and-patch:
+        update-types:
+          - minor
+          - patch
+
+  - package-ecosystem: github-actions
+    directory: "/"
+    schedule:
+      interval: weekly
+    # Свежий релиз экшена не предлагаем неделю: скомпрометированные теги
+    # обычно откатывают за часы или дни, и задержка отсекает большинство таких
+    # историй до того, как они попадут в CI.
+    cooldown:
+      default-days: 7
+    groups:
+      actions:
+        patterns:
+          - "*"
+        update-types:
+          - minor
+          - patch

@@ -1,26 +1,27 @@
 name: Xbox package
 on:
   workflow_dispatch:
+  pull_request:
   push:
-    branches: [main]
+    branches: [master]
 permissions:
   contents: read
 
 jobs:
   package:
-    if: github.event_name == 'workflow_dispatch' || github.event.created || contains(github.event.head_commit.message, '[xbox]')
+    if: github.event_name == 'workflow_dispatch' || github.event_name == 'pull_request' || github.event.created || contains(github.event.head_commit.message, '[xbox]')
     runs-on: windows-2022
     timeout-minutes: 40
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-go@v6
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
         with:
           go-version-file: native/go.mod
           cache-dependency-path: native/go.sum
-      - uses: microsoft/setup-msbuild@v2
-      - uses: msys2/setup-msys2@v2
+      - uses: microsoft/setup-msbuild@6fb02220983dee41ce7ae257b6f4d8f9bf5ed4ce # v2
+      - uses: msys2/setup-msys2@44f5200f40cc9c28b5d3fdc83540783f92d61f5e # v2.35.0
         id: msys2
         with:
           msystem: UCRT64
@@ -31,7 +32,7 @@ jobs:
         run: |
           $env:Path = "${{ steps.msys2.outputs.msys2-location }}\ucrt64\bin;$env:Path"
           .\build.ps1 -Package
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: Xbox-Tail-Browser-x64
           path: |
